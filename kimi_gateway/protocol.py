@@ -78,14 +78,24 @@ def normalize_messages(request: ChatCompletionRequest, settings: Settings) -> No
                             "Remote image URLs are not supported. Use data:image URLs only.",
                             param="messages",
                         )
+                elif part_type in ("audio", "video", "input_audio", "video_url"):
+                    raise GatewayError(
+                        400,
+                        f"Content part of type '{part_type}' is not supported.",
+                        param="messages",
+                    )
             content = "".join(text_parts)
 
         if not isinstance(content, str):
             content = str(content) if content else ""
 
         content = content.strip()
-        if not content and role == "user":
-            raise GatewayError(400, "Empty user message content.", param="messages")
+        if not content:
+            raise GatewayError(
+                400,
+                f"Empty content for '{role}' message at index {i}.",
+                param="messages",
+            )
 
         total_length += len(content)
         if total_length > settings.upstream_max_message_length:
@@ -97,10 +107,10 @@ def normalize_messages(request: ChatCompletionRequest, settings: Settings) -> No
 
         normalized.append({"role": role, "content": content})
 
-    if len(normalized) > settings.upstream_max_conversation * 2:
+    if len(normalized) > settings.upstream_max_conversation:
         raise GatewayError(
             400,
-            f"Conversation has too many messages (max {settings.upstream_max_conversation * 2}).",
+            f"Conversation exceeds configured max of {settings.upstream_max_conversation} messages.",
             param="messages",
         )
 
@@ -134,14 +144,45 @@ async def parse_upstream_sse(lines: AsyncIterable[str]) -> AsyncIterator[Content
                 code="invalid_upstream_sse",
             ) from exc
         if obj.get("error"):
-            yield ErrorEvent(
-                message=str(obj["error"]),
-                error_type=obj.get("type"),
-                retry_after=obj.get("retryAfter"),
-            )
+            yield _error_event_from(obj)
             return
         if "content" in obj:
             yield ContentEvent(content=str(obj["content"]))
+
+
+def _error_event_from(obj: dict) -> ErrorEvent:
+    """Safely extract an ErrorEvent from an upstream payload.
+
+    Upstream ``error`` may be a string or an object with ``message``/``type``
+    fields. Retry-after may be a number or a stringified number.
+    """
+    raw = obj.get("error")
+    error_type: str | None = obj.get("type")
+
+    if isinstance(raw, dict):
+        inner_msg = raw.get("message")
+        inner_type = raw.get("type")
+        message = str(inner_msg) if inner_msg is not None else ""
+        if inner_type and not error_type:
+            error_type = str(inner_type)
+        if not message:
+            message = str(raw)
+    elif raw is None:
+        message = ""
+    else:
+        message = str(raw)
+
+    retry_after_raw = obj.get("retryAfter") or obj.get("retry_after")
+    retry_after: int | None = None
+    if isinstance(retry_after_raw, int):
+        retry_after = retry_after_raw
+    elif isinstance(retry_after_raw, str):
+        try:
+            retry_after = int(retry_after_raw)
+        except ValueError:
+            retry_after = None
+
+    return ErrorEvent(message=message, error_type=error_type, retry_after=retry_after)
 
 
 def build_completion(

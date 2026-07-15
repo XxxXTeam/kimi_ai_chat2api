@@ -59,7 +59,7 @@ class ErrorEvent:
 
 @dataclass(frozen=True)
 class DoneEvent:
-    done: bool = True
+    done: bool = True  # kept frozen+bool to satisfy the brief contract
 
 
 @dataclass
