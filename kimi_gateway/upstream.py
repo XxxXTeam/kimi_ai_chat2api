@@ -31,7 +31,7 @@ def _build_default_client(settings: Settings) -> httpx.AsyncClient:
 
 
 _KAC_PATTERN = re.compile(
-    r'<script>\s*var\s+KAC_CONFIG\s*=\s*(\{[^;]+\})\s*;',
+    r'<script\b[^>]*>\s*var\s+KAC_CONFIG\s*=\s*(\{[^;]+\})\s*;',
     re.DOTALL,
 )
 

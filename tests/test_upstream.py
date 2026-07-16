@@ -15,6 +15,14 @@ def test_parse_kac_config(page_html):
     assert config.max_length == 4000
 
 
+def test_parse_kac_config_allows_script_attributes():
+    """Real upstream uses <script id="kac-chat-js-extra" type="text/javascript">; the parser must accept attributes."""
+    html = '<script id="kac-chat-js-extra" type="text/javascript">var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"attr-nonce","maxLength":"4000"};</script>'
+    config = parse_kac_config(html, "https://kimi-ai.chat/chat/")
+    assert config.nonce == "attr-nonce"
+    assert config.ajax_url.endswith("admin-ajax.php")
+
+
 @pytest.mark.asyncio
 async def test_refreshes_once_after_nonce_failure(test_settings, page_html):
     calls = []
