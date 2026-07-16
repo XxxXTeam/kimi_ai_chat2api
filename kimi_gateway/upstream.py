@@ -272,17 +272,15 @@ class UpstreamSession:
         }
 
         payload: dict[str, object] = {
-            "action": "kimi_chat",
             "nonce": config.nonce,
             "messages": messages,
+            "image": image or "",
         }
-        if image:
-            payload["image"] = image
 
         try:
             async with self._client.stream(
                 "POST",
-                config.ajax_url,
+                f"{config.ajax_url}?action=kac_chat_stream",
                 headers=headers,
                 json=payload,
             ) as resp:

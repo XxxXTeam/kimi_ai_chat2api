@@ -1,4 +1,5 @@
 import asyncio
+import json
 import ssl
 import httpx
 import pytest
@@ -21,6 +22,54 @@ def test_parse_kac_config_allows_script_attributes():
     config = parse_kac_config(html, "https://kimi-ai.chat/chat/")
     assert config.nonce == "attr-nonce"
     assert config.ajax_url.endswith("admin-ajax.php")
+
+
+@pytest.mark.asyncio
+async def test_do_stream_post_uses_chat_stream_action_and_no_body_action(test_settings):
+    """Real upstream expects `?action=kac_chat_stream` on the URL and `{nonce, messages, image}` in the body.
+
+    Regression test: previously the gateway POSTed to the bare ajaxUrl with `action: kimi_chat` in the body.
+    """
+    captured: dict = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"abc","maxLength":"4000"};</script>',
+            )
+        captured["url"] = str(request.url)
+        try:
+            captured["body"] = json.loads(request.content.decode("utf-8"))
+        except Exception:
+            captured["body"] = request.content.decode("utf-8", errors="replace")
+        # Emit one data chunk so the generator returns
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"ok"}\n\ndata: [DONE]\n\n',
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    try:
+        events = [
+            ev async for ev in session.stream_chat([{"role": "user", "content": "hi"}], None)
+        ]
+        assert any(getattr(ev, "content", None) == "ok" for ev in events)
+    finally:
+        await session.close()
+
+    url = captured["url"]
+    assert "wp-admin/admin-ajax.php" in url and "action=kac_chat_stream" in url, url
+    assert url.startswith("https://kimi-ai.chat"), url
+
+    body = captured["body"]
+    assert "action" not in body, body
+    assert body.get("nonce") == "abc"
+    assert body.get("messages") == [{"role": "user", "content": "hi"}]
+    # image is always a string key, defaulting to ""
+    assert body.get("image") == ""
 
 
 @pytest.mark.asyncio
