@@ -13,3 +13,8 @@ wheels/
 .env
 .env.*
 !.env.example
+
+# HTTP archive captures — may contain cookies, nonces, or other
+# upstream session material from third-party demo sites. Never commit
+# a HAR used to reverse-engineer the upstream.
+*.har
