@@ -1,6 +1,14 @@
 import pytest
 
-from kimi_gateway.config import Settings
+from kimi_gateway.config import Settings, get_settings
+
+
+@pytest.fixture(autouse=True)
+def _reset_settings_cache():
+    """Clear the settings cache before and after each test."""
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture

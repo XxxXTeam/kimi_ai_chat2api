@@ -55,6 +55,7 @@ class ErrorEvent:
     message: str
     error_type: str | None = None
     retry_after: int | None = None
+    code: str | None = None
 
 
 @dataclass(frozen=True)

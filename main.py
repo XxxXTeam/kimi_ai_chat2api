@@ -1,6 +1,17 @@
-def main():
-    print("Hello from kimi-ai-chat2api!")
+"""Application entry point.
 
+Loads settings and runs uvicorn with the app factory.
+"""
+from kimi_gateway.app import create_app
+
+app = create_app()
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host=app.state.settings.host,
+        port=app.state.settings.port,
+        reload=False,
+    )
