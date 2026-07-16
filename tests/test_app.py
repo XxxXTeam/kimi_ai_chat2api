@@ -285,13 +285,69 @@ async def test_chat_streaming_yields_openai_chunks(secret_settings):
 
 
 # ---------------------------------------------------------------------------
-# /v1/chat/completions — tools not supported
+# /v1/chat/completions — tools emulation
 # ---------------------------------------------------------------------------
 
 
+class ToolCallsUpstreamSession(FakeUpstreamSession):
+    """Fake upstream that returns content with a tool-call block."""
+
+    def __init__(self, content: str = "Hello"):
+        super().__init__(content=content)
+
+    async def stream_chat(
+        self, messages: list[dict[str, str]], image: str | None
+    ) -> AsyncIterator[ContentEvent | ErrorEvent | DoneEvent]:
+        for char in self._content:
+            yield ContentEvent(content=char)
+        yield DoneEvent(done=True)
+
+
 @pytest.mark.asyncio
-async def test_chat_with_tools_yields_400(secret_settings):
-    app = _make_app(secret_settings)
+async def test_chat_non_streaming_with_tool_calls(secret_settings):
+    """Non-streaming: upstream content with tool block returns message.tool_calls."""
+    content_with_tool = (
+        "Sure, let me get that information.\n"
+        "<<<TOOL_CALLS>>>\n"
+        "[{\"id\": \"tcu_abc123\", \"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"location\\\": \\\"Beijing\\\"}\"}}]\n"
+        "<<<END>>>\n"
+        "I'll check the weather for you."
+    )
+    upstream = FakeUpstreamSession(content=content_with_tool)
+    app = _make_app(secret_settings, upstream=upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret"},
+            json={
+                "model": "kimi-ai-chat",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "stream": False,
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}}}]  ,
+            },
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["choices"][0]["finish_reason"] == "tool_calls"
+    tool_calls = payload["choices"][0]["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "tcu_abc123"
+    assert tool_calls[0]["type"] == "function"
+    assert tool_calls[0]["function"]["name"] == "get_weather"
+    assert tool_calls[0]["function"]["arguments"] == '{"location": "Beijing"}'
+    # Content should have the block stripped
+    content = payload["choices"][0]["message"]["content"]
+    assert "<<<TOOL_CALLS>>>" not in content
+    assert "<<<END>>>" not in content
+
+
+@pytest.mark.asyncio
+async def test_chat_non_streaming_without_tool_block(secret_settings):
+    """Non-streaming: content without tool block behaves normally."""
+    upstream = FakeUpstreamSession(content="Just a plain response.")
+    app = _make_app(secret_settings, upstream=upstream)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -305,8 +361,75 @@ async def test_chat_with_tools_yields_400(secret_settings):
                 "tools": [{"type": "function", "function": {"name": "foo", "parameters": {}}}],
             },
         )
-    assert response.status_code == 400
-    assert "tools" in response.json()["error"]["message"].lower()
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["choices"][0]["finish_reason"] == "stop"
+    assert "tool_calls" not in payload["choices"][0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_chat_streaming_with_tool_calls_final_chunk(secret_settings):
+    """Streaming: final chunk has finish_reason='tool_calls' and aggregated tool_calls."""
+    content_with_tool = (
+        "Here's the result.\n"
+        "<<<TOOL_CALLS>>>\n"
+        "[{\"id\": \"tcu_xyz789\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}}]\n"
+        "<<<END>>>\n"
+        "Done."
+    )
+    upstream = ToolCallsUpstreamSession(content=content_with_tool)
+    app = _make_app(secret_settings, upstream=upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret"},
+            json={
+                "model": "kimi-ai-chat",
+                "messages": [{"role": "user", "content": "time?"}],
+                "stream": True,
+                "tools": [{"type": "function", "function": {"name": "get_time", "parameters": {}}}],
+            },
+        )
+    assert response.status_code == 200
+    import json
+    lines = [l for l in response.text.strip().split("\n\n") if l.startswith("data: ")]
+    # All but last should be text deltas
+    for line in lines[:-1]:
+        chunk = json.loads(line.removeprefix("data: "))
+        delta = chunk["choices"][0]["delta"]
+        # Should not have tool_calls in intermediate deltas
+        assert "tool_calls" not in delta
+    # Last chunk should have finish_reason=tool_calls and tool_calls
+    last_chunk = json.loads(lines[-1].removeprefix("data: "))
+    assert last_chunk["choices"][0]["finish_reason"] == "tool_calls"
+    assert "tool_calls" in last_chunk["choices"][0]["delta"]
+    assert last_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "get_time"
+
+
+@pytest.mark.asyncio
+async def test_chat_streaming_without_tools_still_works(secret_settings):
+    """Streaming without tools parameter is unchanged."""
+    upstream = FakeUpstreamSession(content="Plain text.")
+    app = _make_app(secret_settings, upstream=upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer secret"},
+            json={
+                "model": "kimi-ai-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+    assert response.status_code == 200
+    import json
+    lines = [l for l in response.text.strip().split("\n\n") if l.startswith("data: ")]
+    last_chunk = json.loads(lines[-1].removeprefix("data: "))
+    assert last_chunk["choices"][0]["finish_reason"] == "stop"
 
 
 # ---------------------------------------------------------------------------

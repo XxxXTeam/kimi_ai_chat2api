@@ -14,7 +14,13 @@ from .auth import require_api_key
 from .config import Settings, get_settings
 from .errors import GatewayError, openai_error_response
 from .models import ChatCompletionRequest, ContentEvent, DoneEvent, ErrorEvent
-from .protocol import build_chunk, build_completion, format_sse, normalize_messages
+from .protocol import (
+    build_chunk,
+    build_completion,
+    format_sse,
+    normalize_messages,
+    parse_tool_calls,
+)
 
 if TYPE_CHECKING:
     from .upstream import UpstreamSession
@@ -60,9 +66,11 @@ async def _stream_openai_chunks(
     request_id: str,
     created: int,
 ) -> AsyncIterator[str]:
+    accumulated = ""
     try:
         async for event in upstream.stream_chat(normalized_messages, image):
             if isinstance(event, ContentEvent):
+                accumulated += event.content
                 chunk = build_chunk(
                     model=model,
                     request_id=request_id,
@@ -72,13 +80,38 @@ async def _stream_openai_chunks(
                 )
                 yield format_sse(chunk)
             elif isinstance(event, DoneEvent):
-                chunk = build_chunk(
-                    model=model,
-                    request_id=request_id,
-                    created=created,
-                    delta={},
-                    finish_reason="stop",
-                )
+                # Post-parse accumulated content for tool-call block
+                parsed = parse_tool_calls(accumulated)
+                if parsed is None:
+                    # Malformed JSON in tool block
+                    error_data = {
+                        "error": {
+                            "message": "Malformed tool-call JSON",
+                            "type": "upstream_protocol_error",
+                            "code": "upstream_protocol_error",
+                        }
+                    }
+                    yield format_sse(error_data)
+                    return
+                clean_content, tool_calls = parsed
+                if tool_calls:
+                    # Emit final chunk with tool_calls
+                    chunk = build_chunk(
+                        model=model,
+                        request_id=request_id,
+                        created=created,
+                        delta={"content": clean_content, "tool_calls": tool_calls},
+                        finish_reason="tool_calls",
+                    )
+                else:
+                    # Normal stop
+                    chunk = build_chunk(
+                        model=model,
+                        request_id=request_id,
+                        created=created,
+                        delta={},
+                        finish_reason="stop",
+                    )
                 yield format_sse(chunk)
                 return
             elif isinstance(event, ErrorEvent):
@@ -238,9 +271,21 @@ def create_app(
             content = await _collect_upstream_text(
                 upstream_, normalized.messages, normalized.image
             )
+            # Post-parse content for tool-call block
+            parsed = parse_tool_calls(content)
+            if parsed is None:
+                raise GatewayError(
+                    502,
+                    "Malformed tool-call JSON",
+                    error_type="upstream_protocol_error",
+                    code="upstream_protocol_error",
+                )
+            clean_content, tool_calls = parsed
             return JSONResponse(
                 status_code=200,
-                content=build_completion(request.model, content, request_id, created),
+                content=build_completion(
+                    request.model, clean_content, request_id, created, tool_calls
+                ),
             )
 
         return StreamingResponse(
