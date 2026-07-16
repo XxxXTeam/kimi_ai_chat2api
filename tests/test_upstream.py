@@ -440,3 +440,148 @@ def test_max_conversation_parsed_from_page():
     html = '<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n","maxConversation":"15"};</script>'
     config = parse_kac_config(html, "https://kimi-ai.chat/chat/")
     assert config.max_conversation == 15
+
+
+# ---------------------------------------------------------------------------
+# Rate-limit retry tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sse_rate_limit_event_triggers_refresh_and_retry(test_settings):
+    """SSE ErrorEvent with rate-limit error_type triggers one transparent refresh+retry.
+
+    First stream returns a rate-limit ErrorEvent; second stream (after refresh)
+    returns real content. The caller sees only the recovered content; the
+    rate-limit ErrorEvent is NOT surfaced.
+    """
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.content))
+        if request.url.path == "/chat/":
+            page_count = len([c for c in calls if c[1].endswith("/chat/")])
+            nonce = "refreshed-nonce" if page_count > 1 else "first-nonce"
+            return httpx.Response(
+                200,
+                text=f'<script>var KAC_CONFIG = {{"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"{nonce}"}};</script>',
+            )
+        # First POST: SSE rate-limit error event
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"error":{"message":"You are sending messages too quickly. Please wait a moment and try again.","type":"rate_limit_error"}}\n\n',
+            )
+        # Second POST: succeeds with real content
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"rate-limit recovered"}\n\ndata: [DONE]\n\n',
+        )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+    # Caller must not see the rate-limit ErrorEvent at all.
+    assert all(not isinstance(e, ErrorEvent) for e in events), (
+        f"Unexpected ErrorEvent in output: {[e for e in events if isinstance(e, ErrorEvent)]}"
+    )
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["rate-limit recovered"]
+    # Page was re-fetched exactly once.
+    page_calls = [c for c in calls if c[1].endswith("/chat/")]
+    assert len(page_calls) == 2, f"Expected 2 page fetches, got {len(page_calls)}"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_http_429_triggers_refresh_and_retry_succeeds(test_settings):
+    """HTTP 429 on first POST triggers one transparent refresh+retry; second attempt succeeds."""
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            return httpx.Response(429, text="rate limit", headers={"Retry-After": "10"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"recovered"}\n\ndata: [DONE]\n\n',
+        )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["recovered"], f"Expected ['recovered'], got {contents}"
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 2
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_http_429_triggers_refresh_and_retry_fails_both(test_settings):
+    """HTTP 429 on both POST attempts surfaces 429 upstream_limit with retry_after from second response."""
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            return httpx.Response(429, text="rate limit", headers={"Retry-After": "5"})
+        return httpx.Response(429, text="rate limit", headers={"Retry-After": "30"})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    await session.ensure_ready()
+    with pytest.raises(GatewayError) as exc_info:
+        events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+        async for _ in events:
+            pass
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.code == "upstream_limit"
+    assert exc_info.value.retry_after == 30  # retry_after from second (final) attempt
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 2
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_rate_limit_event_on_both_attempts_propagates_retry_after(test_settings):
+    """Two consecutive SSE rate-limit ErrorEvents propagate the second's retry_after."""
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"error":{"message":"rate limit","type":"rate_limit_error"},"retryAfter":7}\n\n',
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"error":{"message":"still rate limited","type":"rate_limit_error"},"retryAfter":15}\n\n',
+        )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+    # Both attempts returned rate-limit ErrorEvents; the first was intercepted and retried.
+    # After retry also fails, the second ErrorEvent propagates.
+    error_events = [e for e in events if isinstance(e, ErrorEvent)]
+    assert len(error_events) == 1
+    assert error_events[0].retry_after == 15
+    await session.close()

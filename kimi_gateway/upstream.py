@@ -190,16 +190,39 @@ class UpstreamSession:
                             for ev in recovered:
                                 yield ev
                             return
+                        if (
+                            not retrying
+                            and isinstance(event, ErrorEvent)
+                            and self._is_rate_limit_event(event)
+                        ):
+                            # Intercept rate-limit SSE event, drop it,
+                            # refresh, and queue events from the recovered
+                            # stream so we can yield them transparently.
+                            self._page_config = None
+                            config = await self.ensure_ready()
+                            retrying = True
+                            recovered = []
+                            async for ev in self._do_stream(config, messages, image):
+                                recovered.append(ev)
+                            for ev in recovered:
+                                yield ev
+                            return
                         else:
                             yield event
                     return
                 except GatewayError as exc:
-                    if not self._is_nonce_error(exc) or retrying:
+                    if self._is_nonce_error(exc) and not retrying:
+                        # Clear stale config and refresh once
+                        self._page_config = None
+                        config = await self.ensure_ready()
+                        retrying = True
+                    elif not retrying and exc.code == "upstream_limit":
+                        # Rate-limit HTTP error: clear config, refresh, and retry once.
+                        self._page_config = None
+                        config = await self.ensure_ready()
+                        retrying = True
+                    else:
                         raise
-                    # Clear stale config and refresh once
-                    self._page_config = None
-                    config = await self.ensure_ready()
-                    retrying = True
                 except (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.PoolTimeout) as exc:
                     if retrying:
                         raise GatewayError(
@@ -346,6 +369,17 @@ class UpstreamSession:
             event.error_type == "nonce_invalid"
             or "nonce_invalid" in (event.message or "").lower()
             or "invalid nonce" in (event.message or "").lower()
+        )
+
+    def _is_rate_limit_event(self, event: ErrorEvent) -> bool:
+        """Return True if an SSE ErrorEvent indicates a rate-limit condition."""
+        msg = (event.message or "").lower()
+        return (
+            event.error_type in ("limit", "rate_limit", "rate_limit_error")
+            or "limit" in msg
+            or "please wait" in msg
+            or "too quickly" in msg
+            or "sending messages too quickly" in msg
         )
 
 
