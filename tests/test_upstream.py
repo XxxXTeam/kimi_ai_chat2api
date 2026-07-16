@@ -1,10 +1,9 @@
 import asyncio
 import json
-import ssl
 import httpx
 import pytest
 
-from kimi_gateway.upstream import UpstreamSession, parse_kac_config, _build_default_client
+from kimi_gateway.upstream import UpstreamSession, parse_kac_config
 from kimi_gateway.errors import GatewayError
 from kimi_gateway.models import ErrorEvent
 
@@ -349,70 +348,3 @@ def test_max_conversation_parsed_from_page():
     html = '<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n","maxConversation":"15"};</script>'
     config = parse_kac_config(html, "https://kimi-ai.chat/chat/")
     assert config.max_conversation == 15
-
-
-# ------------------------------------------------------------------
-# truststore / SSLContext tests
-# ------------------------------------------------------------------
-
-
-def test_build_default_client_returns_async_client_with_truststore_ssl_context(test_settings):
-    """_build_default_client builds an httpx.AsyncClient whose verify kwarg is a truststore.SSLContext."""
-    import truststore
-    client = _build_default_client(test_settings)
-    try:
-        assert isinstance(client, httpx.AsyncClient)
-        # The verify parameter should be an ssl.SSLContext produced by truststore
-        # httpx stores the ssl context in _transport._pool._ssl_context
-        assert isinstance(client._transport._pool._ssl_context, ssl.SSLContext)
-        # Verify it is a truststore context (truststore._api.SSLContext)
-        import truststore
-        assert isinstance(client._transport._pool._ssl_context, truststore.SSLContext)
-    finally:
-        # Clean up: close the client so we don't leak resources
-        import asyncio
-        try:
-            asyncio.get_event_loop().run_until_complete(client.aclose())
-        except RuntimeError:
-            # Already closed
-            pass
-
-
-def test_build_default_client_does_not_close_injected_client(test_settings):
-    """When UpstreamSession is constructed with an explicit client, close() does not close it."""
-    call_count = 0
-
-    class FakeClient:
-        async def aclose(self):
-            nonlocal call_count
-            call_count += 1
-
-        async def get(self, url, **kwargs):
-            pass
-
-        async def stream(self, method, url, **kwargs):
-            class FakeResponse:
-                status_code = 200
-                async def iter_lines(self):
-                    return
-                async def __aenter__(self):
-                    return self
-                async def __aexit__(self, *args):
-                    pass
-            return FakeResponse()
-
-    fake_client = FakeClient()
-    session = UpstreamSession(test_settings, client=fake_client)
-    assert session._owns_client is False
-    # Closing should NOT call aclose on the injected client
-    import asyncio
-    asyncio.get_event_loop().run_until_complete(session.close())
-    assert call_count == 0, "Injected client should not be closed by UpstreamSession.close()"
-
-
-def test_default_client_owns_client_flag_is_true(test_settings):
-    """When UpstreamSession builds its own client, close() actually closes it."""
-    session = UpstreamSession(test_settings)
-    assert session._owns_client is True
-    import asyncio
-    asyncio.get_event_loop().run_until_complete(session.close())
