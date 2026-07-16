@@ -555,7 +555,13 @@ async def test_http_429_triggers_refresh_and_retry_fails_both(test_settings):
 
 @pytest.mark.asyncio
 async def test_sse_rate_limit_event_on_both_attempts_propagates_retry_after(test_settings):
-    """Two consecutive SSE rate-limit ErrorEvents propagate the second's retry_after."""
+    """Two consecutive SSE rate-limit ErrorEvents raise a real 429 with the second's retry_after.
+
+    The first rate-limit SSE event is intercepted and triggers a retry. When the
+    recovered stream also yields a rate-limit SSE event, a real GatewayError(429)
+    is raised — not a fake streaming error chunk — so the OpenAI gateway can
+    return a proper 429 response with Retry-After header.
+    """
     calls = []
     async def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, str(request.url)))
@@ -578,10 +584,60 @@ async def test_sse_rate_limit_event_on_both_attempts_propagates_retry_after(test
         )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     session = UpstreamSession(test_settings, client=client)
+    await session.ensure_ready()
+    with pytest.raises(GatewayError) as exc_info:
+        events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+        async for _ in events:
+            pass
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.code == "upstream_limit"
+    assert exc_info.value.retry_after == 15
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 2
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_rate_limit_first_retry_succeeds_with_content_then_second_only_no_error_event(test_settings):
+    """First attempt rate-limited; second attempt returns content only — caller sees content, zero ErrorEvents.
+
+    Unlike the nonce-retry path (which is all-or-nothing), the SSE rate-limit retry
+    is transparent: the rate-limit event is dropped, the recovered stream is yielded
+    as-is. This test confirms that when the second attempt succeeds with real content,
+    no ErrorEvent ever reaches the caller.
+    """
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.content))
+        if request.url.path == "/chat/":
+            page_count = len([c for c in calls if c[1].endswith("/chat/")])
+            nonce = "refreshed-nonce" if page_count > 1 else "first-nonce"
+            return httpx.Response(
+                200,
+                text=f'<script>var KAC_CONFIG = {{"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"{nonce}"}};</script>',
+            )
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"error":{"message":"You are sending messages too quickly.","type":"rate_limit_error"}}\n\n',
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"hello from second attempt"}\n\ndata: [DONE]\n\n',
+        )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
     events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
-    # Both attempts returned rate-limit ErrorEvents; the first was intercepted and retried.
-    # After retry also fails, the second ErrorEvent propagates.
-    error_events = [e for e in events if isinstance(e, ErrorEvent)]
-    assert len(error_events) == 1
-    assert error_events[0].retry_after == 15
+    # Caller must not see any ErrorEvent — the rate-limit was silently dropped
+    # and the recovered content was yielded transparently.
+    assert all(not isinstance(e, ErrorEvent) for e in events), (
+        f"Unexpected ErrorEvent in output: {[e for e in events if isinstance(e, ErrorEvent)]}"
+    )
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["hello from second attempt"]
+    page_calls = [c for c in calls if c[1].endswith("/chat/")]
+    assert len(page_calls) == 2
     await session.close()

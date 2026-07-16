@@ -204,6 +204,18 @@ class UpstreamSession:
                             recovered = []
                             async for ev in self._do_stream(config, messages, image):
                                 recovered.append(ev)
+                            # If the recovered stream itself yields a rate-limit
+                            # ErrorEvent, raise a real 429 instead of yielding
+                            # a fake streaming error chunk to the client.
+                            for ev in recovered:
+                                if isinstance(ev, ErrorEvent) and self._is_rate_limit_event(ev):
+                                    raise GatewayError(
+                                        429,
+                                        "Upstream rate limit exceeded",
+                                        error_type="rate_limit_error",
+                                        code="upstream_limit",
+                                        retry_after=ev.retry_after,
+                                    )
                             for ev in recovered:
                                 yield ev
                             return
