@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, AsyncIterator
 from urllib.parse import urljoin, urlparse
 
+import ssl
+
 import httpx
+import truststore
 
 from .errors import GatewayError
 from .models import ContentEvent, DoneEvent, ErrorEvent
@@ -16,6 +19,15 @@ from .protocol import parse_upstream_sse
 
 if TYPE_CHECKING:
     from .config import Settings
+
+
+def _build_default_client(settings: Settings) -> httpx.AsyncClient:
+    """Build the default AsyncClient using truststore for system TLS certs."""
+    ssl_context = truststore.SSLContext(protocol=ssl.PROTOCOL_TLS_CLIENT)
+    return httpx.AsyncClient(
+        timeout=settings.upstream_timeout_seconds,
+        verify=ssl_context,
+    )
 
 
 _KAC_PATTERN = re.compile(
@@ -125,7 +137,7 @@ class UpstreamSession:
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None):
         self._settings = settings
-        self._client = client if client is not None else httpx.AsyncClient(timeout=settings.upstream_timeout_seconds)
+        self._client = client if client is not None else _build_default_client(settings)
         self._owns_client = client is None
         self._lock = asyncio.Lock()
         self._sem = asyncio.Semaphore(settings.upstream_max_concurrent)
