@@ -200,6 +200,18 @@ class UpstreamSession:
                     self._page_config = None
                     config = await self.ensure_ready()
                     retrying = True
+                except (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.PoolTimeout) as exc:
+                    if retrying:
+                        raise GatewayError(
+                            502,
+                            "Upstream request failed",
+                            error_type="upstream_error",
+                            code="upstream_network_error",
+                        ) from exc
+                    # Transparent retry: clear config, refresh, and continue
+                    self._page_config = None
+                    config = await self.ensure_ready()
+                    retrying = True
         finally:
             self._sem.release()
 
@@ -308,6 +320,9 @@ class UpstreamSession:
                 error_type="upstream_error",
                 code="upstream_timeout",
             ) from exc
+        except (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.PoolTimeout) as exc:
+            # Re-raise transport errors so stream_chat can perform a transparent retry.
+            raise
         except httpx.HTTPError as exc:
             raise GatewayError(
                 502,

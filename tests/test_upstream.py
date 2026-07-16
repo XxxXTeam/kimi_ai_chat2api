@@ -161,6 +161,98 @@ async def test_429_returns_retry_after(test_settings):
 
 
 @pytest.mark.asyncio
+async def test_transport_error_retries_once_and_succeeds(test_settings):
+    """Connect error on first POST attempt triggers one transparent retry; second attempt succeeds."""
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        # First POST: simulate a dropped stream (corporate proxy issue)
+        post_count = len([c for c in calls if c[0] == "POST"])
+        if post_count == 1:
+            raise httpx.ConnectError("connection refused")
+        # Second POST: succeeds
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"recovered"}\n\ndata: [DONE]\n\n',
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["recovered"]
+    # One page fetch + two POST attempts
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 2
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_transport_error_on_both_attempts_propagates_502(test_settings):
+    """Connect error on both POST attempts surfaces 502 upstream_network_error."""
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        raise httpx.ConnectError("connection reset")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    await session.ensure_ready()
+    with pytest.raises(GatewayError) as exc_info:
+        events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+        async for _ in events:
+            pass
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "upstream_network_error"
+    # One page fetch + two failed POST attempts
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 2
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_timeout_not_retried_504_preserved(test_settings):
+    """Timeout is NOT retried; current 504 behavior is preserved."""
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>',
+            )
+        raise httpx.TimeoutException("timed out")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    await session.ensure_ready()
+    with pytest.raises(GatewayError) as exc_info:
+        events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+        async for _ in events:
+            pass
+    assert exc_info.value.status_code == 504
+    assert exc_info.value.code == "upstream_timeout"
+    # Only one POST attempt (no retry for timeouts)
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 1
+    await session.close()
+
+
+@pytest.mark.asyncio
 async def test_timeout_maps_to_504(test_settings):
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/chat/":
