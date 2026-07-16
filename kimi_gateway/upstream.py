@@ -6,6 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, AsyncIterator
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -83,9 +84,8 @@ def parse_kac_config(html: str, page_url: str) -> PageConfig:
         ajax_url = "https:" + ajax_url
     elif ajax_url.startswith("/"):
         # Root-relative — combine with page origin
-        from urllib.parse import urlparse, urljoin
-        origin = urlparse(page_url).netloc
-        ajax_url = f"{urlparse(page_url).scheme}://{origin}{ajax_url}"
+        parsed = urlparse(page_url)
+        ajax_url = f"{parsed.scheme}://{parsed.netloc}{ajax_url}"
     elif not ajax_url.startswith(("http://", "https://")):
         ajax_url = urljoin(page_url, ajax_url)
 
@@ -118,10 +118,10 @@ class UpstreamSession:
     """Manages HTTP sessions to the upstream Kimi AI gateway with nonce refresh.
 
     The session holds a cached page config (including a fresh nonce) and
-    transparently retries once when a nonce-invalid error is detected.
+    transparently retries once when a nonce-invalid error is detected
+    (either as an HTTP 401/403 or as an SSE ErrorEvent with code
+    ``nonce_invalid`` / error_type ``nonce_invalid``).
     """
-
-    _STATUSES = ("uninitialized", "ready", "error")
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None):
         self._settings = settings
@@ -156,17 +156,42 @@ class UpstreamSession:
         """Stream chat events from the upstream gateway.
 
         Acquires the concurrency semaphore before sending. On nonce-invalid
-        responses (401/403 or SSE error) clears the cached config, refreshes
-        under the lock, and retries exactly once.
+        responses (401/403 HTTP, raised ``GatewayError`` with code
+        ``nonce_invalid``, or an SSE ``ErrorEvent`` whose
+        code/error_type indicates a stale nonce) clears the cached config,
+        refreshes under the lock, and retries exactly once. The recovered
+        stream is yielded transparently to the caller — a nonce-invalid
+        SSE ``ErrorEvent`` is never passed through to the consumer.
         """
         await self._sem.acquire()
         try:
             config = await self.ensure_ready()
             retrying = False
             while True:
+                # Buffer events so we can intercept a leading nonce-invalid
+                # SSE ErrorEvent before yielding anything to the caller.
+                recovered: list[ContentEvent | ErrorEvent | DoneEvent] | None = None
                 try:
                     async for event in self._do_stream(config, messages, image):
-                        yield event
+                        if (
+                            not retrying
+                            and isinstance(event, ErrorEvent)
+                            and self._is_nonce_error_event(event)
+                        ):
+                            # Intercept nonce-invalid SSE event, drop it,
+                            # refresh, and queue events from the recovered
+                            # stream so we can yield them transparently.
+                            self._page_config = None
+                            config = await self.ensure_ready()
+                            retrying = True
+                            recovered = []
+                            async for ev in self._do_stream(config, messages, image):
+                                recovered.append(ev)
+                            for ev in recovered:
+                                yield ev
+                            return
+                        else:
+                            yield event
                     return
                 except GatewayError as exc:
                     if not self._is_nonce_error(exc) or retrying:
@@ -193,7 +218,11 @@ class UpstreamSession:
     # ------------------------------------------------------------------
 
     async def _fetch_page_config(self) -> PageConfig:
-        """GET the upstream page and parse its KAC_CONFIG."""
+        """GET the upstream page and parse its KAC_CONFIG.
+
+        Note: ``httpx.TimeoutException`` is a subclass of ``httpx.HTTPError``,
+        so it must be caught first to map timeouts to 504 (rather than 502).
+        """
         page_url = self._settings.upstream_page_url
         try:
             resp = await self._client.get(page_url)
@@ -292,19 +321,22 @@ class UpstreamSession:
     def _is_nonce_error(self, exc: GatewayError) -> bool:
         """Return True if the error indicates a stale nonce."""
         return (
-            exc.code in ("nonce_invalid",)
-            or (exc.status_code in (401, 403))
+            exc.code == "nonce_invalid"
+            or exc.error_type == "nonce_invalid"
+            or exc.status_code in (401, 403)
             or (exc.error_type == "auth_error" and "nonce" in exc.message.lower())
         )
 
-    @property
-    def _retry_after_from_response(self):
-        # Import at call time to avoid circular issues; this is a method for easier override in tests
-        return _retry_after_from_response
+    def _is_nonce_error_event(self, event: ErrorEvent) -> bool:
+        """Return True if an SSE ErrorEvent indicates a stale nonce."""
+        return (
+            event.error_type == "nonce_invalid"
+            or "nonce_invalid" in (event.message or "").lower()
+            or "invalid nonce" in (event.message or "").lower()
+        )
 
 
 def _origin_from_url(url: str) -> str:
-    from urllib.parse import urlparse
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"
 

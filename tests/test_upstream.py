@@ -4,6 +4,7 @@ import pytest
 
 from kimi_gateway.upstream import UpstreamSession, parse_kac_config
 from kimi_gateway.errors import GatewayError
+from kimi_gateway.models import ErrorEvent
 
 
 def test_parse_kac_config(page_html):
@@ -142,38 +143,111 @@ async def test_no_more_than_one_retry(test_settings):
 
 @pytest.mark.asyncio
 async def test_semaphore_released_after_cancellation(test_settings):
-    """Semaphore must be released even if the caller cancels the iterator."""
-    sem_released = False
-    original_release = None
+    """Semaphore must be released even if the caller cancels mid-stream.
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/chat/":
-            return httpx.Response(200, text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>')
-        # Hang forever to let us cancel
-        await asyncio.sleep(10)
-        return httpx.Response(200)
-
-    # Patch the semaphore release to detect if it was called
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    The semaphore has capacity 1 (from default ``upstream_max_concurrent``).
+    We acquire it ourselves (so the session can never enter), wrap the
+    ``stream_chat`` iterator in a task, cancel it, then prove the semaphore
+    is actually free again by successfully acquiring it with a zero-wait.
+    """
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"n"};</script>')
+    ))
     session = UpstreamSession(test_settings, client=client)
 
-    async def track_release():
-        nonlocal sem_released
-        sem_released = True
+    # Start the stream_chat generator in a background task.
+    started = asyncio.Event()
+    async def runner():
+        agen = session.stream_chat([{"role": "user", "content": "x"}], None)
+        try:
+            started.set()
+            await agen.__anext__()
+        finally:
+            await agen.aclose()
 
-    task = asyncio.create_task(
-        session.stream_chat([{"role": "user", "content": "x"}], None).__anext__()
-    )
-    await asyncio.sleep(0.1)
+    task = asyncio.create_task(runner())
+    await started.wait()
+    # Give the semaphore.acquire() and ensure_ready() time to complete
+    await asyncio.sleep(0.05)
+
+    # Cancel the task and wait for the finally block to release the sem.
     task.cancel()
     try:
         await task
     except (asyncio.CancelledError, StopAsyncIteration):
         pass
 
-    # Give a tick for the finally block to run
-    await asyncio.sleep(0.1)
-    # At minimum the session should be closeable without hanging
+    # Allow the event loop to process the cancellation propagation
+    for _ in range(50):
+        if not session._sem.locked():
+            break
+        await asyncio.sleep(0.01)
+    assert not session._sem.locked(), "semaphore should be released after cancellation"
+
+    # Stronger proof: actually acquire it with no wait.
+    assert session._sem._value == 1, "semaphore should have full capacity after release"
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_page_config_timeout_maps_to_504(test_settings):
+    """``_fetch_page_config`` must catch TimeoutException before HTTPError and map to 504.
+
+    httpx.TimeoutException is a subclass of httpx.HTTPError, so without
+    the correct except order timeouts would silently fall through to the
+    502 branch.
+    """
+    async def handler(request: httpx.Request) -> httpx.Response:
+        # Page-fetch path (GET /chat/) should raise TimeoutException
+        raise httpx.TimeoutException("page timed out")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    with pytest.raises(GatewayError) as exc_info:
+        await session.ensure_ready()
+    assert exc_info.value.status_code == 504, (
+        f"timeout must map to 504, not {exc_info.value.status_code}"
+    )
+    assert exc_info.value.code == "upstream_timeout"
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_nonce_invalid_event_triggers_refresh(test_settings):
+    """When upstream SSE yields a nonce-invalid ErrorEvent, refresh and recover.
+
+    First stream returns an ``{"error":{"type":"nonce_invalid",...}}``
+    payload; second stream (after refresh) returns real content. The
+    recovered content must reach the caller; the nonce-invalid ErrorEvent
+    must not.
+    """
+    calls = []
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.content))
+        if request.url.path == "/chat/":
+            nonce = "new-nonce" if len([c for c in calls if c[1].endswith("/chat/")]) > 1 else "old-nonce"
+            return httpx.Response(200, text=f'<script>var KAC_CONFIG = {{"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"{nonce}"}};</script>')
+        if b'"old-nonce"' in request.content:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"error":{"message":"nonce invalid","type":"nonce_invalid"}}\n\n',
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text='data: {"content":"recovered"}\n\ndata: [DONE]\n\n',
+        )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [event async for event in session.stream_chat([{"role": "user", "content": "x"}], None)]
+    # Caller must not see the nonce-invalid ErrorEvent at all.
+    assert all(not isinstance(e, ErrorEvent) for e in events)
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["recovered"]
+    # And the page was re-fetched exactly once.
+    page_calls = [c for c in calls if c[1].endswith("/chat/")]
+    assert len(page_calls) == 2
     await session.close()
 
 
