@@ -395,17 +395,19 @@ async def test_chat_streaming_with_tool_calls_final_chunk(secret_settings):
     assert response.status_code == 200
     import json
     lines = [l for l in response.text.strip().split("\n\n") if l.startswith("data: ")]
-    # All but last should be text deltas
-    for line in lines[:-1]:
-        chunk = json.loads(line.removeprefix("data: "))
-        delta = chunk["choices"][0]["delta"]
-        # Should not have tool_calls in intermediate deltas
-        assert "tool_calls" not in delta
-    # Last chunk should have finish_reason=tool_calls and tool_calls
-    last_chunk = json.loads(lines[-1].removeprefix("data: "))
+    # The stream must terminate with the OpenAI [DONE] sentinel.
+    assert lines[-1] == "data: [DONE]"
+    chunks = [json.loads(l.removeprefix("data: ")) for l in lines[:-1]]
+    # All but the final chunk are plain text deltas.
+    for chunk in chunks[:-1]:
+        assert "tool_calls" not in chunk["choices"][0]["delta"]
+    # Final chunk carries finish_reason=tool_calls and the aggregated tool_calls.
+    last_chunk = chunks[-1]
     assert last_chunk["choices"][0]["finish_reason"] == "tool_calls"
-    assert "tool_calls" in last_chunk["choices"][0]["delta"]
-    assert last_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "get_time"
+    tool_calls = last_chunk["choices"][0]["delta"]["tool_calls"]
+    assert tool_calls[0]["function"]["name"] == "get_time"
+    # Streaming tool_calls deltas require an "index" for client-side assembly.
+    assert tool_calls[0]["index"] == 0
 
 
 @pytest.mark.asyncio
@@ -428,7 +430,8 @@ async def test_chat_streaming_without_tools_still_works(secret_settings):
     assert response.status_code == 200
     import json
     lines = [l for l in response.text.strip().split("\n\n") if l.startswith("data: ")]
-    last_chunk = json.loads(lines[-1].removeprefix("data: "))
+    assert lines[-1] == "data: [DONE]"
+    last_chunk = json.loads(lines[-2].removeprefix("data: "))
     assert last_chunk["choices"][0]["finish_reason"] == "stop"
 
 
@@ -483,9 +486,12 @@ async def test_chat_streaming_upstream_error_yields_sse_error_event(secret_setti
     import json
 
     lines = [l for l in response.text.strip().split("\n\n") if l.startswith("data: ")]
-    assert len(lines) == 1
-    chunk = json.loads(lines[0].removeprefix("data: "))
-    assert "error" in chunk["choices"][0]["delta"]
+    # An error mid-stream is emitted as a standalone OpenAI error payload,
+    # then the stream is terminated with [DONE].
+    assert lines[-1] == "data: [DONE]"
+    error_payload = json.loads(lines[0].removeprefix("data: "))
+    assert error_payload["error"]["code"] == "upstream_network_error"
+    assert error_payload["error"]["type"] == "upstream_error"
 
 
 # ---------------------------------------------------------------------------

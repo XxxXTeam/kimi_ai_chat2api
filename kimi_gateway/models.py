@@ -35,6 +35,7 @@ class ChatCompletionRequest(BaseModel):
     user: str | None = None
     tools: Any = Field(default=None)
     tool_choice: Any = Field(default=None)
+    stream_options: dict[str, Any] | None = None
     response_format: Any = Field(default=None)
     seed: float | None = None
     service_tier: str | None = None

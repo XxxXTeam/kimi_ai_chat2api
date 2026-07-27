@@ -2,7 +2,7 @@ import pytest
 from kimi_gateway.config import Settings
 from kimi_gateway.errors import GatewayError
 from kimi_gateway.models import ChatCompletionRequest
-from kimi_gateway.protocol import normalize_messages, parse_upstream_sse
+from kimi_gateway.protocol import normalize_messages, parse_tool_calls, parse_upstream_sse
 
 
 def test_normalizes_text_messages():
@@ -304,3 +304,51 @@ def test_parse_tool_calls_multiple_calls():
     assert len(tool_calls) == 2
     assert tool_calls[0]["function"]["name"] == "a"
     assert tool_calls[1]["function"]["name"] == "b"
+
+
+# ---------------------------------------------------------------------------
+# Tool-call parsing — tolerance for real upstream output
+# ---------------------------------------------------------------------------
+
+
+def test_parse_tool_calls_accepts_bare_json_array_without_markers():
+    """The live model often emits the tool-call array without the <<<TOOL_CALLS>>> markers.
+
+    Verified against the real upstream: a forced tool_choice returns the bare
+    JSON array as the whole response body, so the parser must accept it.
+    """
+    raw = (
+        '[{"id": "", "type": "function", "function": '
+        '{"name": "get_weather", "arguments": "{\\"city\\": \\"Tokyo\\"}"}}]'
+    )
+    result = parse_tool_calls(raw)
+    assert result is not None
+    cleaned, tool_calls = result
+    assert cleaned == ""
+    assert tool_calls[0]["function"]["name"] == "get_weather"
+
+
+def test_parse_tool_calls_accepts_fenced_json_array():
+    """A ```json fenced array is also accepted."""
+    raw = '```json\n[{"type": "function", "function": {"name": "f", "arguments": "{}"}}]\n```'
+    result = parse_tool_calls(raw)
+    assert result is not None
+    _, tool_calls = result
+    assert tool_calls[0]["function"]["name"] == "f"
+
+
+def test_parse_tool_calls_leaves_ordinary_prose_and_plain_arrays_alone():
+    """Bare-array tolerance must not misread normal answers as tool calls."""
+    assert parse_tool_calls("Just a normal answer.") == ("Just a normal answer.", [])
+    assert parse_tool_calls("[1, 2, 3]") == ("[1, 2, 3]", [])
+    # A JSON array of objects that aren't tool calls is left as content.
+    assert parse_tool_calls('[{"a": 1}]') == ('[{"a": 1}]', [])
+
+
+def test_normalize_messages_rejects_empty_messages():
+    """An empty messages array is a 400, not an upstream 502."""
+    request = ChatCompletionRequest(model="kimi-ai-chat", messages=[])
+    with pytest.raises(GatewayError) as exc_info:
+        normalize_messages(request, Settings(_env_file=None, api_keys=("real",)))
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.param == "messages"

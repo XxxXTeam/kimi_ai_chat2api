@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, AsyncIterator
 
@@ -17,9 +18,13 @@ from .models import ChatCompletionRequest, ContentEvent, DoneEvent, ErrorEvent
 from .protocol import (
     build_chunk,
     build_completion,
+    build_usage,
+    build_usage_chunk,
     format_sse,
     normalize_messages,
     parse_tool_calls,
+    prompt_text_from_messages,
+    stream_tool_call_deltas,
 )
 
 if TYPE_CHECKING:
@@ -65,69 +70,118 @@ async def _stream_openai_chunks(
     model: str,
     request_id: str,
     created: int,
+    include_usage: bool = False,
 ) -> AsyncIterator[str]:
     accumulated = ""
-    try:
-        async for event in upstream.stream_chat(normalized_messages, image):
-            if isinstance(event, ContentEvent):
-                accumulated += event.content
-                chunk = build_chunk(
-                    model=model,
-                    request_id=request_id,
-                    created=created,
-                    delta={"content": event.content},
-                    finish_reason=None,
-                )
-                yield format_sse(chunk)
-            elif isinstance(event, DoneEvent):
-                # Post-parse accumulated content for tool-call block
-                parsed = parse_tool_calls(accumulated)
-                if parsed is None:
-                    # Malformed JSON in tool block
-                    error_data = {
+    role_sent = False
+
+    def _finalize(text: str) -> list[str]:
+        """Build the terminating SSE frames for a completed stream.
+
+        Returns the frames to emit: an optional tool-call/stop chunk, an
+        optional usage chunk, and the ``[DONE]`` sentinel.
+        """
+        parsed = parse_tool_calls(text)
+        if parsed is None:
+            return [
+                format_sse(
+                    {
                         "error": {
                             "message": "Malformed tool-call JSON",
                             "type": "upstream_protocol_error",
                             "code": "upstream_protocol_error",
                         }
                     }
-                    yield format_sse(error_data)
-                    return
-                clean_content, tool_calls = parsed
-                if tool_calls:
-                    # Emit final chunk with tool_calls
-                    chunk = build_chunk(
+                ),
+                format_sse("[DONE]"),
+            ]
+        clean_content, tool_calls = parsed
+        if tool_calls:
+            final = build_chunk(
+                model=model,
+                request_id=request_id,
+                created=created,
+                delta={"tool_calls": stream_tool_call_deltas(tool_calls)},
+                finish_reason="tool_calls",
+            )
+        else:
+            final = build_chunk(
+                model=model,
+                request_id=request_id,
+                created=created,
+                delta={},
+                finish_reason="stop",
+            )
+        frames = [format_sse(final)]
+        if include_usage:
+            frames.append(
+                format_sse(
+                    build_usage_chunk(
                         model=model,
                         request_id=request_id,
                         created=created,
-                        delta={"content": clean_content, "tool_calls": tool_calls},
-                        finish_reason="tool_calls",
+                        usage=build_usage(
+                            prompt_text_from_messages(normalized_messages),
+                            clean_content,
+                        ),
                     )
-                else:
-                    # Normal stop
-                    chunk = build_chunk(
+                )
+            )
+        frames.append(format_sse("[DONE]"))
+        return frames
+
+    try:
+        async for event in upstream.stream_chat(normalized_messages, image):
+            if isinstance(event, ContentEvent):
+                accumulated += event.content
+                # OpenAI's first delta carries the assistant role; some SDKs
+                # rely on it to open the message.
+                delta: dict = {"content": event.content}
+                if not role_sent:
+                    delta = {"role": "assistant", "content": event.content}
+                    role_sent = True
+                chunk = build_chunk(
+                    model=model,
+                    request_id=request_id,
+                    created=created,
+                    delta=delta,
+                    finish_reason=None,
+                )
+                yield format_sse(chunk)
+            elif isinstance(event, DoneEvent):
+                for frame in _finalize(accumulated):
+                    yield frame
+                return
+            elif isinstance(event, ErrorEvent):
+                error_code = getattr(event, "code", None) or event.error_type or "upstream_error"
+                # Mid-stream errors are surfaced as a standalone error payload
+                # followed by [DONE]; "error" is not a valid OpenAI
+                # finish_reason, so the terminating chunk uses "stop".
+                yield format_sse(
+                    {
+                        "error": {
+                            "message": event.message,
+                            "type": event.error_type or "upstream_error",
+                            "code": error_code,
+                        }
+                    }
+                )
+                yield format_sse(
+                    build_chunk(
                         model=model,
                         request_id=request_id,
                         created=created,
                         delta={},
                         finish_reason="stop",
                     )
-                yield format_sse(chunk)
-                return
-            elif isinstance(event, ErrorEvent):
-                error_code = getattr(event, "code", None) or event.error_type or "upstream_error"
-                error_chunk = build_chunk(
-                    model=model,
-                    request_id=request_id,
-                    created=created,
-                    delta={
-                        "content": f"[upstream error: {event.message}]",
-                        "error": {"message": event.message, "type": event.error_type, "code": error_code},
-                    },
-                    finish_reason="error",
                 )
-                yield format_sse(error_chunk)
+                yield format_sse("[DONE]")
                 return
+        # Upstream closed the connection without sending a [DONE] sentinel.
+        # Terminate the OpenAI stream properly rather than leaving the client
+        # waiting on a stream that never finishes.
+        for frame in _finalize(accumulated):
+            yield frame
     except GatewayError as exc:
         error_data = {
             "error": {
@@ -137,6 +191,7 @@ async def _stream_openai_chunks(
             }
         }
         yield format_sse(error_data)
+        yield format_sse("[DONE]")
         return
 
 
@@ -246,6 +301,21 @@ def create_app(
             "data": [_model_record(alias) for alias in settings_.model_aliases],
         }
 
+    @app.get("/v1/models/{model_id:path}")
+    async def retrieve_model(
+        model_id: str, _: str = Depends(require_api_key)
+    ) -> dict:
+        settings_: Settings = app.state.settings  # type: ignore[assignment]
+        if model_id not in settings_.model_aliases:
+            raise GatewayError(
+                404,
+                f"The model '{model_id}' does not exist",
+                error_type="invalid_request_error",
+                param="model",
+                code="model_not_found",
+            )
+        return _model_record(model_id)
+
     @app.post("/v1/chat/completions")
     async def chat_completions(
         request: ChatCompletionRequest,
@@ -262,10 +332,25 @@ def create_app(
                 code="invalid_model",
             )
 
+        if request.n is not None and request.n != 1:
+            raise GatewayError(
+                400,
+                "Only n=1 is supported.",
+                param="n",
+                code="unsupported_value",
+            )
+
         normalized = normalize_messages(request, settings_)
 
-        request_id = f"chatcmpl-{id(request):x}"
+        # id(request) is only unique among live objects; a recycled address
+        # could repeat an id across requests, so use a random token.
+        request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+
+        include_usage = False
+        stream_options = request.stream_options
+        if isinstance(stream_options, dict):
+            include_usage = bool(stream_options.get("include_usage"))
 
         if not request.stream:
             content = await _collect_upstream_text(
@@ -284,7 +369,14 @@ def create_app(
             return JSONResponse(
                 status_code=200,
                 content=build_completion(
-                    request.model, clean_content, request_id, created, tool_calls
+                    request.model,
+                    clean_content,
+                    request_id,
+                    created,
+                    tool_calls,
+                    usage=build_usage(
+                        prompt_text_from_messages(normalized.messages), clean_content
+                    ),
                 ),
             )
 
@@ -296,6 +388,7 @@ def create_app(
                 request.model,
                 request_id,
                 created,
+                include_usage,
             ),
             media_type="text/event-stream",
             headers={

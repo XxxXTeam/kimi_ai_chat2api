@@ -17,15 +17,54 @@ from .models import (
 from .config import Settings
 
 
-def parse_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]] | None:
-    """Extract tool-call JSON block from content.
+def _validate_tool_calls(parsed: Any) -> list[dict[str, Any]] | None:
+    """Return ``parsed`` if it is a well-formed list of tool calls, else None."""
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    for item in parsed:
+        if not isinstance(item, dict):
+            return None
+        if "type" not in item or "function" not in item:
+            return None
+        func = item["function"]
+        if not isinstance(func, dict) or "name" not in func or "arguments" not in func:
+            return None
+    return parsed
 
-    Looks for ``<<<TOOL_CALLS>>>`` ... ``<<<END>>>`` markers.
-    Returns (cleaned_content, tool_calls_list) on success, or None on malformed JSON.
+
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
+
+def parse_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]] | None:
+    """Extract a tool-call JSON block from model output.
+
+    Primary form is the instructed ``<<<TOOL_CALLS>>> ... <<<END>>>`` block.
+    In practice the upstream model frequently emits the correct JSON array
+    while dropping the markers (and sometimes wraps it in a ``` fence), so a
+    whole-response bare JSON array of well-formed tool calls is accepted as a
+    fallback.
+
+    Returns (cleaned_content, tool_calls) or None if a marked block contains
+    malformed JSON.
     """
     pattern = r"<<<TOOL_CALLS>>>\s*(.*?)\s*<<<END>>>"
     match = re.search(pattern, content, re.DOTALL)
     if match is None:
+        # Fallback: the entire response is a bare (optionally fenced) JSON
+        # array of tool calls. Only treat it as tool calls when it fully
+        # validates, so ordinary prose or unrelated JSON is left untouched.
+        stripped = content.strip()
+        fence = _FENCE_RE.match(stripped)
+        if fence:
+            stripped = fence.group(1).strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                candidate = json.loads(stripped)
+            except json.JSONDecodeError:
+                return (content, [])
+            validated = _validate_tool_calls(candidate)
+            if validated is not None:
+                return ("", validated)
         return (content, [])
     json_str = match.group(1).strip()
     # Remove the block from content
@@ -141,6 +180,14 @@ def normalize_messages(request: ChatCompletionRequest, settings: Settings) -> No
     roles = {"system", "user", "assistant", "tool"}
     total_length = 0
 
+    if not request.messages:
+        raise GatewayError(
+            400,
+            "'messages' must contain at least one message.",
+            param="messages",
+            code="empty_messages",
+        )
+
     # Collect existing system messages to prepend tool prompt to the first one
     existing_system_indices: list[int] = []
     for i, msg in enumerate(request.messages):
@@ -242,6 +289,9 @@ def normalize_messages(request: ChatCompletionRequest, settings: Settings) -> No
             # Prepend a system message
             normalized.insert(0, {"role": "system", "content": tools_prompt})
 
+    # Roles pass through unchanged: the live upstream honours `system` and
+    # `tool` turns natively (verified against the real endpoint), even though
+    # the browser widget only ever emits user/assistant.
     return NormalizedMessages(messages=normalized, image=image_url)
 
 
@@ -342,18 +392,63 @@ def _normalize_tool_calls(tool_calls: list[dict[str, Any]]) -> list[dict[str, An
     return result
 
 
+def estimate_tokens(text: str) -> int:
+    """Approximate a token count for ``text``.
+
+    The upstream never reports usage, but OpenAI clients (and cost/quota
+    dashboards built on them) expect a numeric ``usage`` block. CJK codepoints
+    are counted as roughly one token each and remaining runs of non-CJK text at
+    about four characters per token. This is an estimate, not a true tokenizer
+    count.
+    """
+    if not text:
+        return 0
+
+    cjk = 0
+    other_chars = 0
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x4E00 <= code <= 0x9FFF  # CJK unified ideographs
+            or 0x3040 <= code <= 0x30FF  # kana
+            or 0xAC00 <= code <= 0xD7AF  # hangul
+            or 0x3400 <= code <= 0x4DBF  # CJK ext A
+        ):
+            cjk += 1
+        else:
+            other_chars += 1
+    return cjk + (other_chars + 3) // 4
+
+
+def build_usage(prompt_text: str, completion_text: str) -> dict[str, int]:
+    """Build an estimated OpenAI ``usage`` block."""
+    prompt_tokens = estimate_tokens(prompt_text)
+    completion_tokens = estimate_tokens(completion_text)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
+def prompt_text_from_messages(messages: list[dict[str, str]]) -> str:
+    """Join normalized messages into a single string for token estimation."""
+    return "\n".join(msg.get("content", "") for msg in messages)
+
+
 def build_completion(
     model: str,
     content: str,
     request_id: str,
     created: int,
     tool_calls: list[dict[str, Any]] | None = None,
+    usage: dict[str, int] | None = None,
 ) -> dict:
     """Build a full OpenAI chat completion response dict."""
     if tool_calls:
         tool_calls = _normalize_tool_calls(tool_calls)
-        message = {"role": "assistant", "content": content, "tool_calls": tool_calls}
-        finish_reason: str | list = "tool_calls"
+        message = {"role": "assistant", "content": content or None, "tool_calls": tool_calls}
+        finish_reason: str = "tool_calls"
     else:
         message = {"role": "assistant", "content": content}
         finish_reason = "stop"
@@ -366,14 +461,11 @@ def build_completion(
             {
                 "index": 0,
                 "message": message,
+                "logprobs": None,
                 "finish_reason": finish_reason,
             }
         ],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        },
+        "usage": usage if usage is not None else build_usage("", content),
     }
 
 
@@ -394,10 +486,46 @@ def build_chunk(
             {
                 "index": 0,
                 "delta": delta,
+                "logprobs": None,
                 "finish_reason": finish_reason,
             }
         ],
     }
+
+
+def build_usage_chunk(
+    model: str,
+    request_id: str,
+    created: int,
+    usage: dict[str, int],
+) -> dict:
+    """Build the trailing usage-only chunk for ``stream_options.include_usage``.
+
+    OpenAI sends this chunk with an empty ``choices`` array after the final
+    content chunk.
+    """
+    return {
+        "id": request_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": usage,
+    }
+
+
+def stream_tool_call_deltas(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert tool calls into OpenAI streaming delta form.
+
+    Streaming tool calls carry a positional ``index`` on each entry; the
+    non-streaming message form does not.
+    """
+    deltas: list[dict[str, Any]] = []
+    for i, tc in enumerate(_normalize_tool_calls(tool_calls)):
+        entry = dict(tc)
+        entry["index"] = i
+        deltas.append(entry)
+    return deltas
 
 
 def format_sse(data: dict | str) -> str:

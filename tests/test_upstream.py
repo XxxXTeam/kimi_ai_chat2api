@@ -641,3 +641,85 @@ async def test_sse_rate_limit_first_retry_succeeds_with_content_then_second_only
     page_calls = [c for c in calls if c[1].endswith("/chat/")]
     assert len(page_calls) == 2
     await session.close()
+
+
+# ---------------------------------------------------------------------------
+# Session-expired (stale nonce) recovery — HAR/live-verified behaviour
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_session_expired_sse_triggers_nonce_refresh_and_retry(test_settings):
+    """A stale nonce comes back as HTTP 200 + {"error":"Your session expired..."}.
+
+    Verified against live upstream: an invalid nonce does NOT produce a 401/403,
+    it produces a 200 text/event-stream whose single data frame is
+    ``{"error":"Your session expired. Please refresh the page and try again."}``.
+    The session must treat that as a nonce error, re-fetch the page for a fresh
+    nonce, and retry once — without surfacing the error to the caller.
+    """
+    posts: list[str] = []
+    nonces = iter(["stale-nonce", "fresh-nonce"])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chat/":
+            nonce = next(nonces)
+            return httpx.Response(
+                200,
+                text='<script id="kac-chat-js-extra">var KAC_CONFIG = '
+                f'{{"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"{nonce}"}};</script>',
+            )
+        body = json.loads(request.content)
+        posts.append(body["nonce"])
+        if body["nonce"] == "stale-nonce":
+            return httpx.Response(
+                200,
+                text='data: {"error":"Your session expired. Please refresh the page and try again."}\n\n',
+                headers={"Content-Type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            text='data: {"content":"recovered"}\n\ndata: [DONE]\n\n',
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    events = [e async for e in session.stream_chat([{"role": "user", "content": "hi"}], None)]
+
+    # Retried with a freshly fetched nonce, and the caller never saw the error.
+    assert posts == ["stale-nonce", "fresh-nonce"]
+    contents = [e.content for e in events if hasattr(e, "content")]
+    assert contents == ["recovered"]
+    assert not any(isinstance(e, ErrorEvent) for e in events)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_post_sends_browser_like_headers(test_settings):
+    """Upstream sits behind Cloudflare; the POST must carry the browser headers seen in the HAR."""
+    captured: dict = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chat/":
+            return httpx.Response(
+                200,
+                text='<script>var KAC_CONFIG = {"ajaxUrl":"https://kimi-ai.chat/wp-admin/admin-ajax.php","nonce":"abc"};</script>',
+            )
+        captured.update(request.headers)
+        return httpx.Response(
+            200,
+            text='data: {"content":"ok"}\n\ndata: [DONE]\n\n',
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    session = UpstreamSession(test_settings, client=client)
+    _ = [e async for e in session.stream_chat([{"role": "user", "content": "hi"}], None)]
+
+    assert captured["origin"] == "https://kimi-ai.chat"
+    assert captured["referer"] == "https://kimi-ai.chat/chat/"
+    assert captured["accept"] == "*/*"
+    assert captured["sec-fetch-site"] == "same-origin"
+    assert "Mozilla/5.0" in captured["user-agent"]
+    await client.aclose()
